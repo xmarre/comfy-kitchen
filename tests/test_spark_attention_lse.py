@@ -1,0 +1,72 @@
+"""CUDA tests for the partition normalizer emitted by grouped Spark."""
+
+import pytest
+import torch
+
+import comfy_kitchen as ck
+from comfy_kitchen.backends import cuda
+
+
+def _device(width):
+    device = torch.device("cuda")
+    if not ck.spark_attention_lse_is_available(device, width):
+        pytest.skip(f"Spark with LSE is unavailable for head width {width}")
+    return device
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("width", [64, 128])
+def test_grouped_spark_normalizer_restores_centering_and_query_order(dtype, width):
+    device = _device(width)
+    # Constant, nonzero keys give the same logit for every key of each query.
+    # Per-query logits still vary. This catches missing centering, a wrong log
+    # base, wrong softmax scale, and LSE written in reordered query order.
+    batch, rows, heads = 2, 257, 3
+    scale = 0.125
+    gen = torch.Generator(device=device).manual_seed(7)
+    signs = torch.randint(0, 2, (batch, rows, heads, width), device=device, generator=gen)
+    q = (2 * signs - 1).to(dtype)
+    k = torch.full((batch, 1, heads, width), 0.25, dtype=dtype, device=device).expand_as(q)
+    v = torch.full_like(q, -0.5)
+    out, lse = ck.spark_attention_with_lse(q, k, v, topk_ratio=0.25, scale=scale)
+    dense_lse = (q.double() * k.double()).sum(dim=-1).transpose(1, 2) * scale
+    dense_lse += torch.tensor(rows, device=device, dtype=torch.float64).log()
+    assert lse.dtype == torch.float32 and lse.shape == (batch, heads, rows)
+    # The exact and summarized probabilities are quantized per tile.
+    torch.testing.assert_close(lse.double(), dense_lse, rtol=0, atol=0.025)
+    torch.testing.assert_close(out, v, rtol=0, atol=0.005)
+
+
+@pytest.mark.parametrize("ratio", [0.2, 1.0])
+def test_same_operator_with_or_without_lse_and_composes_with_exact_text(ratio):
+    width, length = 128, 259
+    device = _device(width)
+    gen = torch.Generator(device=device).manual_seed(11)
+    q = torch.randint(-1, 2, (1, length, 2, width), device=device, generator=gen).half()
+    # With one constant key/value per ordered block, every virtual key is an
+    # exact representation of that block before kernel quantization.
+    k = torch.randint(-1, 2, (1, 5, 2, width), device=device, generator=gen).half()
+    v = torch.randint(-1, 2, k.shape, device=device, generator=gen).half()
+    k, v = (t.repeat_interleave(64, dim=1)[:, :length] for t in (k, v))
+    order = torch.arange(length, device=device, dtype=torch.int32).expand(1, 2, length).contiguous()
+    lse = torch.empty((1, 2, length), dtype=torch.float32, device=device)
+    image = cuda.sol_attn(q, k, v, order=order, topk_ratio=ratio, _lse=lse)
+    plain = cuda.sol_attn(q, k, v, order=order, topk_ratio=ratio)
+    torch.testing.assert_close(image, plain, rtol=0, atol=0)
+    torch.testing.assert_close(lse.double(), _scores(q, k).logsumexp(-1), rtol=0, atol=0.05)
+
+    text_k = q[:, :9].contiguous()
+    text_v = -text_k
+    text_scores = _scores(q, text_k)
+    text_lse = text_scores.logsumexp(-1)
+    text = text_scores.softmax(-1) @ text_v.transpose(1, 2).double()
+    image_weight = torch.sigmoid(lse.double() - text_lse).unsqueeze(-1)
+    combined = image_weight * image.transpose(1, 2) + (1 - image_weight) * text
+    dense = _scores(q, torch.cat((k, text_k), dim=1)).softmax(-1)
+    dense = dense @ torch.cat((v, text_v), dim=1).transpose(1, 2).double()
+    relative_rms = (combined - dense).square().mean().sqrt() / dense.square().mean().sqrt()
+    assert relative_rms < 0.04
+
+
+def _scores(q, k):
+    return q.transpose(1, 2).double() @ k.transpose(1, 2).double().transpose(-1, -2) * q.shape[-1] ** -0.5
