@@ -3153,6 +3153,8 @@ def sol_attn(
     q_offset: int = 0,
     order: torch.Tensor | None = None,
     key_order_from: int | None = None,
+    *,
+    _lse: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sol-Attn sparse attention over ``(B, T, H, D)`` bf16 or fp16 tensors;
     k and v may be longer than q. See sage_attention/sol_attn.cu and the
@@ -3241,6 +3243,7 @@ def sol_attn(
         tail=ktail, token_aug=int(token_aug), q_offset=int(q_offset),
         order=None if order is None else _wrap_for_dlpack(order),
         topk_count=_topk_budget(p, sb, topk_ratio),
+        **({"lse": _wrap_for_dlpack(_lse)} if _lse is not None else {}),
     )
     if coarse_gate is not None:
         lengths = _block_lengths(t, (t + 63) // 64, q.device, block_len)

@@ -390,3 +390,29 @@ pytest -v
 # Run specific test
 pytest tests/test_backends.py::TestBackendSystem::test_list_backends
 ```
+
+### Grouped Spark attention with partition statistics
+
+On a compatible CUDA build, `spark_attention_with_lse(q, k, v, topk_ratio=...)`
+returns the attention output and an FP32 natural-log normalizer from the same
+Spark reduction. Inputs and output have layout `[batch, tokens, heads, width]`.
+The normalizer has layout `[batch, heads, tokens]` in the original query order.
+Use `spark_attention_lse_is_available(device, head_dim)` to check availability.
+
+Spark evaluates selected 64-token blocks and represents each remaining block
+with one weighted key/value and a logit bias. The returned normalizer covers
+both branches, including quantization of scores and probabilities. For an
+independent partition with output `O` and natural-log normalizer `L`, weight
+`O` by `exp(L - logsumexp(all_partition_L))` when recombining the outputs.
+
+The grouped API accepts nonempty, unmasked, equal-shape fp16/bf16 Q/K/V with
+a supported head width. The CUDA path restores the score shift removed by
+key centering. The ordinary output-only and chunked APIs keep their existing
+contracts. The grouping planner uses CUDA linear algebra that can synchronize
+with the host.
+
+`python samples/benchmark_spark_lse.py` measures grouped Spark, Spark with
+normalizer output, and dense INT8 at 7,744, 24,025, and 73,984 tokens. It
+compares sampled output rows, normalizers and text mass against FP64.
+The benchmark uses synthetic tensors, so checkpoint quality and guidance
+fidelity require evaluation with model inputs.
