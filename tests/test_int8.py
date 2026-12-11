@@ -1162,3 +1162,42 @@ def test_explicit_int8_config_output_dtype(dtype, code):
             wrap(a), wrap(b), wrap(xs), wrap(ws), wrap(out), code, -1, stream.cuda_stream
         )
     stream.synchronize()
+
+
+@requires_cuda_backend
+@torch.inference_mode()
+def test_krea2_int8_ab_route_and_fallback(monkeypatch):
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires SM80 or later")
+    from comfy_kitchen.backends import cuda as backend
+
+    m, n, k = 8049, 1536, 6144
+    x = torch.randn(m, k, device="cuda", dtype=torch.float16)
+    weight = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
+    scale = torch.full((n,), 0.005, device="cuda", dtype=torch.float32)
+    monkeypatch.setattr(backend, "_KREA2_INT8_AB", False)
+    expected = backend.int8_linear(x, weight, scale, convrot=True)
+    original = backend._C.cutlass_int8_dequant_config
+    calls = []
+
+    def spy(*args):
+        calls.append(args[-2])
+        return original(*args)
+
+    monkeypatch.setattr(backend, "_krea2_int8_ab_device", lambda _: True)
+    monkeypatch.setattr(backend, "_KREA2_INT8_AB", True)
+    monkeypatch.setattr(backend._C, "cutlass_int8_dequant_config", spy)
+    actual = backend.int8_linear(x, weight, scale, convrot=True)
+    assert calls == [1]
+    assert torch.equal(actual, expected)
+
+    def rejected(*args):
+        calls.append(args[-2])
+        return False
+
+    monkeypatch.setattr(backend._C, "cutlass_int8_dequant_config", rejected)
+    assert torch.equal(backend.int8_linear(x, weight, scale, convrot=True), expected)
+    assert calls == [1, 1]
+    backend.int8_linear(x[:128], weight, scale, convrot=True)
+    backend.int8_linear(x[:128], weight, scale, convrot=False)
+    assert calls == [1, 1]

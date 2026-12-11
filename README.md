@@ -276,6 +276,14 @@ the complete model's cache behavior. Close other GPU workloads before
 running; the largest cases require several GiB of free VRAM. This benchmark
 does not change production dispatch or establish model output quality.
 
+For an end-to-end qualification of the measured alternatives, set
+`CK_INT8_KREA2_AB=1` before process startup. This diagnostic opt-in applies
+only to six exact FP16, bias-free, residual-free ConvRot-256 GEMM shapes on
+SM120 with 188 SMs, outside compilation and stream capture. Each accepted
+explicit route is logged once per shape and device; rejection falls through
+to standard dispatch. Unset the variable (or set it to `0`) for the control.
+This is not a general tuned dispatch policy.
+
 ## Installation
 
 ### From PyPI
