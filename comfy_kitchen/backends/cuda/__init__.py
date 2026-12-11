@@ -2202,6 +2202,39 @@ def int8_linear(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    return _int8_linear(x, weight, weight_scale, bias, out_dtype, convrot, convrot_groupsize,
+                        input_act, input_act_weight, input_act_eps, residual, residual_scale)
+
+
+def _shared_convrot_linears(x, operands):
+    """All operands have passed the layout and CUDA dispatch checks."""
+    k = x.shape[-1]
+    rows = x.view(-1, k)
+    if (rows.shape[0] <= 2 or not 256 <= k <= _CONVROT_FUSED_MAX_K or k % 256
+            or not _convrot_fused_shared_memory_fits(rows, k, 256)):
+        return NotImplemented
+    # Keep both buffers local to one stream and one immutable input. No
+    # workspace survives the group, including on an exception partway through.
+    prepared = quantize_int8_rowwise_convrot64(rows, 256)
+    return tuple(_int8_linear(x, weight, scale, convrot=True, prepared=prepared)
+                 for weight, scale in operands)
+
+
+def _int8_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor = None,
+    out_dtype: torch.dtype = None,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+    input_act: str | None = None,
+    input_act_weight: torch.Tensor | None = None,
+    input_act_eps: float = 0.0,
+    residual: torch.Tensor | None = None,
+    residual_scale: torch.Tensor | None = None,
+    *, prepared=None,
+) -> torch.Tensor:
     if residual is not None and residual_scale is None:
         raise ValueError("int8_linear: residual requires residual_scale")
     orig_shape = x.shape
@@ -2306,8 +2339,9 @@ def int8_linear(
         )
         return _finish(out)
 
-    # cuBLAS INT8 GEMM requires row-wise quantized activations and tensor-wise quantized weights.
-    if convrot:
+    if prepared is not None:
+        x_qdata, x_scale = prepared
+    elif convrot:
         # Fused wins for small K (narrow block) and large K (wide block); the
         # 5120 < K < 8192 band loses to the rotate-matmul path on both, so skip
         # it. (Real model hidden dims avoid that band anyway.)
