@@ -1130,3 +1130,115 @@ def test_convrot_bf16_fast_path_matches_existing_kernel(rows, offset):
     expected_q, expected_scale = cuda.quantize_int8_rowwise_convrot64(reference, 256)
     assert torch.equal(q, expected_q)
     assert torch.equal(scale.view(torch.int32), expected_scale.view(torch.int32))
+
+@requires_cuda_backend
+@pytest.mark.parametrize("dtype,code", [(torch.float16, 1), (torch.bfloat16, 2)])
+@torch.inference_mode()
+def test_explicit_int8_config_output_dtype(dtype, code):
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires SM80 or later")
+    from comfy_kitchen.backends import cuda as backend
+
+    c, wrap = backend._C, backend._wrap_for_dlpack
+    m, n, k = 2051, 512, 256
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        a = torch.randint(-127, 128, (m, k), dtype=torch.int8, device="cuda")
+        b = torch.randint(-127, 128, (n, k), dtype=torch.int8, device="cuda")
+        xs = torch.rand(m, 1, device="cuda") * 0.01
+        ws = torch.rand(n, device="cuda") * 0.01
+        ref = torch.empty((m, n), dtype=dtype, device="cuda")
+        out = torch.empty_like(ref)
+        empty = backend._empty_cuda_tensor(a.device, dtype)
+        assert c.cutlass_int8_dequant(
+            wrap(a), wrap(b), wrap(xs), wrap(ws), wrap(empty), wrap(ref), code, stream.cuda_stream
+        )
+        for config in (0, 1, 12, 13):
+            assert c.cutlass_int8_dequant_config(
+                wrap(a), wrap(b), wrap(xs), wrap(ws), wrap(out), code, config, stream.cuda_stream
+            )
+            assert torch.equal(out, ref)
+        assert not c.cutlass_int8_dequant_config(
+            wrap(a), wrap(b), wrap(xs), wrap(ws), wrap(out), code, -1, stream.cuda_stream
+        )
+    stream.synchronize()
+
+
+@pytest.mark.parametrize("measured,n,k,config", [
+    (8049, 6144, 6144, 0),
+    (8049, 1536, 6144, 1),
+    (8049, 6144, 16384, 0),
+    (24330, 6144, 6144, 0),
+    (24330, 1536, 6144, 0),
+    (74289, 1536, 6144, 0),
+])
+def test_krea2_int8_ab_grid_boundaries(measured, n, k, config):
+    from comfy_kitchen.backends import cuda as backend
+
+    select = backend._krea2_int8_ab_config
+    lo = ((measured - 1) // 128) * 128 + 1
+    hi = lo + 127
+    for m in range(lo, hi + 1):
+        assert select(m, n, k) == config
+    assert select(measured - 8, n, k) == config
+    for m in (0, -1, lo - 1, hi + 1):
+        assert select(m, n, k) is None
+    assert select(measured, n + 16, k) is None
+    assert select(measured, n, k + 256) is None
+
+
+@pytest.mark.parametrize("m,n,k", [
+    (8049, 16384, 6144),
+    (24330, 16384, 6144),
+    (24330, 6144, 16384),
+    (74289, 6144, 6144),
+    (74289, 16384, 6144),
+    (74289, 6144, 16384),
+])
+def test_krea2_int8_ab_unchanged_geometries(m, n, k):
+    from comfy_kitchen.backends import cuda as backend
+
+    assert backend._krea2_int8_ab_config(m, n, k) is None
+    assert backend._krea2_int8_ab_config(m - 8, n, k) is None
+
+
+@requires_cuda_backend
+@torch.inference_mode()
+def test_krea2_int8_ab_route_and_fallback(monkeypatch):
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires SM80 or later")
+    from comfy_kitchen.backends import cuda as backend
+
+    # Exercise a prompt-length variant rather than the measured M itself.
+    m, n, k = 8041, 1536, 6144
+    x = torch.randn(m, k, device="cuda", dtype=torch.float16)
+    weight = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
+    scale = torch.full((n,), 0.005, device="cuda", dtype=torch.float32)
+    monkeypatch.setattr(backend, "_KREA2_INT8_AB", False)
+    expected = backend.int8_linear(x, weight, scale, convrot=True)
+    original = backend._C.cutlass_int8_dequant_config
+    calls = []
+
+    def spy(*args):
+        calls.append(args[-2])
+        return original(*args)
+
+    monkeypatch.setattr(backend, "_krea2_int8_ab_device", lambda _: True)
+    monkeypatch.setattr(backend, "_KREA2_INT8_AB", True)
+    monkeypatch.setattr(backend._C, "cutlass_int8_dequant_config", spy)
+    actual = backend.int8_linear(x, weight, scale, convrot=True)
+    assert calls == [1]
+    assert torch.equal(actual, expected)
+
+    def rejected(*args):
+        calls.append(args[-2])
+        return False
+
+    monkeypatch.setattr(backend._C, "cutlass_int8_dequant_config", rejected)
+    assert torch.equal(backend.int8_linear(x, weight, scale, convrot=True), expected)
+    assert calls == [1, 1]
+    backend.int8_linear(x[:128], weight, scale, convrot=True)
+    backend.int8_linear(x, weight, scale, convrot=False)
+    backend.int8_linear(x, weight, scale, bias=torch.zeros(n, device=x.device, dtype=x.dtype),
+                        convrot=True)
+    assert calls == [1, 1]
