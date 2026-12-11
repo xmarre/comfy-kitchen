@@ -73,6 +73,11 @@ def sweep(m, n, k, dtype, code, repeats, scrub, seed):
             unequal.append(cfg)
             continue
         accepted.append(cfg)
+    if len(accepted) == 1:
+        raise RuntimeError(
+            f"No explicit config matched automatic dispatch for {(m, n, k)}; "
+            f"rejected={rejected}, unequal={unequal}. Check the installed CUDA build."
+        )
     # No timing of incorrect or unsupported candidates.
     del ref
     samples = {str(cfg): [] for cfg in accepted}
