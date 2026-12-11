@@ -1199,5 +1199,7 @@ def test_krea2_int8_ab_route_and_fallback(monkeypatch):
     assert torch.equal(backend.int8_linear(x, weight, scale, convrot=True), expected)
     assert calls == [1, 1]
     backend.int8_linear(x[:128], weight, scale, convrot=True)
-    backend.int8_linear(x[:128], weight, scale, convrot=False)
+    backend.int8_linear(x, weight, scale, convrot=False)
+    backend.int8_linear(x, weight, scale, bias=torch.zeros(n, device=x.device, dtype=x.dtype),
+                        convrot=True)
     assert calls == [1, 1]
