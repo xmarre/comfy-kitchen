@@ -43,16 +43,16 @@ def sweep(m, n, k, dtype, code, repeats, scrub, seed):
     ref = torch.empty((m, n), device=device, dtype=dtype)
     out = torch.empty_like(ref)
     empty = backend._empty_cuda_tensor(device, dtype)
-    # Keep all tensors alive and wrap once, outside measurement.
-    aw, bw, xw, ww, rw, ow, ew = map(wrap, (a, b, xs, ws, ref, out, empty))
     ptr = stream.cuda_stream
 
-    def launch(config, dst=ow):
+    def launch(config, dst=out):
+        # DLPack capsules are single-use; export fresh capsules per invocation.
+        aw, bw, xw, ww = map(wrap, (a, b, xs, ws))
         if config == "auto":
-            return c.cutlass_int8_dequant(aw, bw, xw, ww, ew, dst, code, ptr)
-        return c.cutlass_int8_dequant_config(aw, bw, xw, ww, dst, code, config, ptr)
+            return c.cutlass_int8_dequant(aw, bw, xw, ww, wrap(empty), wrap(dst), code, ptr)
+        return c.cutlass_int8_dequant_config(aw, bw, xw, ww, wrap(dst), code, config, ptr)
 
-    if not launch("auto", rw):
+    if not launch("auto", ref):
         raise RuntimeError(f"automatic CUTLASS route rejected {(m, n, k)}")
     stream.synchronize()
     # Check a small independently computed sample using exact integer accumulation.
@@ -74,7 +74,7 @@ def sweep(m, n, k, dtype, code, repeats, scrub, seed):
             continue
         accepted.append(cfg)
     # No timing of incorrect or unsupported candidates.
-    del rw, ref
+    del ref
     samples = {str(cfg): [] for cfg in accepted}
     begin, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     for iteration in range(repeats + 1):
