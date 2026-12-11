@@ -261,6 +261,21 @@ shapes require substantial free memory, especially for the initial paired
 comparison. This measures the layout API in isolation. Validate the consuming
 model separately, including hooks, weight patches, and actual residency.
 
+### Fused INT8 GEMM configuration sweep
+
+`python samples/benchmark_int8_configs.py` measures the current bias-free
+CUTLASS INT8 GEMM configurations with FP16 output on representative Krea 2
+projection shapes. The row counts include conditioning and reference tokens;
+override them with `--rows` for another workload. `--dtype bfloat16` selects
+the corresponding BF16 kernels. The sweep checks an independent sampled
+integer reference, rejects configurations whose full output differs from
+automatic dispatch, then reports randomized interleaved CUDA-event samples
+as JSON lines. The default cache-perturbation buffer is 256 MiB; use
+`--cache-scrub-mib 0` for repeated-operand timings. Neither mode reproduces
+the complete model's cache behavior. Close other GPU workloads before
+running; the largest cases require several GiB of free VRAM. This benchmark
+does not change production dispatch or establish model output quality.
+
 ## Installation
 
 ### From PyPI
