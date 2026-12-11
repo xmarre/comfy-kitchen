@@ -2383,6 +2383,10 @@ extern "C" {
         int64_t workspace_size,
         cudaStream_t stream);
 
+    bool launch_quantize_int8_gated_convrot(
+        const void *input, const void *other, const uint16_t *lut, int8_t *output, float *scales,
+        int64_t rows, int columns, int dtype, int act, cudaStream_t stream);
+
     void launch_quantize_int8_rowwise_kernel(
         const void* input,
         void* output,
@@ -4239,6 +4243,31 @@ void quantize_int8_convrot_staged(
         stream);
 }
 
+bool quantize_int8_gated_convrot(
+    nb::ndarray<nb::ndim<2>, nb::device::cuda, nb::c_contig> input,
+    nb::ndarray<nb::ndim<2>, nb::device::cuda, nb::c_contig> other,
+    nb::ndarray<int16_t, nb::ndim<1>, nb::device::cuda, nb::c_contig> lut,
+    nb::ndarray<int8_t, nb::ndim<2>, nb::device::cuda, nb::c_contig> output,
+    nb::ndarray<float, nb::ndim<2>, nb::device::cuda, nb::c_contig> scales,
+    int act, uintptr_t stream_ptr) {
+    const auto rows = input.shape(0);
+    const auto cols = input.shape(1);
+    const int dtype = map_dtype_to_code(input.dtype());
+    if ((act != comfy::kActSwiGLU && act != comfy::kActSigmoidGate)
+        || (dtype != 1 && dtype != 2) || map_dtype_to_code(other.dtype()) != dtype
+        || lut.shape(0) != 65536 || lut.device_id() != input.device_id()
+        || cols > 16384 || other.shape(0) != rows || other.shape(1) != cols
+        || output.shape(0) != rows || output.shape(1) != cols
+        || scales.shape(0) != rows || scales.shape(1) != 1
+        || other.device_id() != input.device_id() || output.device_id() != input.device_id()
+        || scales.device_id() != input.device_id()) {
+        throw std::invalid_argument("Invalid gated INT8 ConvRot operands");
+    }
+    return launch_quantize_int8_gated_convrot(input.data(), other.data(),
+        reinterpret_cast<const uint16_t *>(lut.data()), output.data(),
+        scales.data(), rows, int(cols), dtype, act, reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
 void quantize_int8_rowwise_convrot64(
     nb::ndarray<nb::ndim<2>, nb::device::cuda> input,
     nb::ndarray<int8_t, nb::ndim<2>, nb::device::cuda> output,
@@ -5323,6 +5352,7 @@ NB_MODULE(_C, m) {
           nb::arg("seed"),
           nb::arg("stream_ptr"));
 
+    m.def("quantize_int8_gated_convrot", &quantize_int8_gated_convrot);
     m.def("quantize_int8_rowwise_convrot64", &quantize_int8_rowwise_convrot64,
           "Fused ConvRot rowwise INT8 quantization using 64-lane FHT groups. "
           "act_code applies an activation to the input first (the comfy::kAct* "
