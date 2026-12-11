@@ -242,6 +242,25 @@ dq = qt.dequantize()
 ```
 
 
+### Shared ConvRot projections
+
+Under inference mode, call `TensorWiseINT8Layout.linear_shared_input(x, weights)`
+for a tuple of bias-free INT8 ConvRot linears that consume one unchanged
+contiguous FP16 or BF16 CUDA tensor. Keep all weights resident on that device
+for the call. The method checks the whole group before quantizing. It returns
+a tuple of separate outputs in weight order, or `NotImplemented` for standard
+per-layer dispatch. It honors backend selection and excludes tiled/transposed
+weights, small row counts, graph capture, autocast and other rotation sizes.
+The row codes and FP32 scales live only for that call. Each GEMM retains its
+own shape, weight scale, output dtype and backend epilogue.
+
+`python samples/benchmark_shared_convrot.py --rows 74224` checks output
+equality and reports first calls, interleaved warm wall and CUDA-event
+samples and memory peaks. Rows include all text and image tokens. Large
+shapes require substantial free memory, especially for the initial paired
+comparison. This measures the layout API in isolation. Validate the consuming
+model separately, including hooks, weight patches, and actual residency.
+
 ## Installation
 
 ### From PyPI
