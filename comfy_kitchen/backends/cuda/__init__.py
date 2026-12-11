@@ -1742,17 +1742,25 @@ _CONVROT_FUSED_MAX_K = 16384
 _DISABLE_CUTLASS_INT8 = os.environ.get("COMFY_KITCHEN_DISABLE_CUTLASS", "0") == "1"
 
 
-# Opt-in qualification of the exact measured FP16 ConvRot GEMM shapes.
-# Keep the general CUTLASS selector as the default until model-level validation.
+# Opt-in qualification of FP16 ConvRot GEMM tile grids. Configurations
+# 0, 1 and 13 all have a 128-row CTA tile; varying M within the same tile
+# count preserves the output grid and Stream-K wave partition. N and K
+# remain exact. This is a bounded experiment, not a general tuned selector.
 _KREA2_INT8_AB = os.environ.get("CK_INT8_KREA2_AB", "0") == "1"
 _KREA2_INT8_AB_CONFIGS = {
-    (8049, 6144, 6144): 0,
-    (8049, 1536, 6144): 1,
-    (8049, 6144, 16384): 0,
-    (24330, 6144, 6144): 0,
-    (24330, 1536, 6144): 0,
-    (74289, 1536, 6144): 0,
+    (63, 6144, 6144): 0,
+    (63, 1536, 6144): 1,
+    (63, 6144, 16384): 0,
+    (191, 6144, 6144): 0,
+    (191, 1536, 6144): 0,
+    (581, 1536, 6144): 0,
 }
+
+
+def _krea2_int8_ab_config(m: int, n: int, k: int) -> int | None:
+    if m <= 0:
+        return None
+    return _KREA2_INT8_AB_CONFIGS.get(((m + 127) // 128, n, k))
 
 
 @cache
@@ -2496,7 +2504,7 @@ def _int8_linear(
                 and bias is None and residual is None
                 and not torch.compiler.is_compiling()
                 and hasattr(_C, "cutlass_int8_dequant_config")):
-            config = _KREA2_INT8_AB_CONFIGS.get((m, n, k))
+            config = _krea2_int8_ab_config(m, n, k)
             device_index = x_qdata.get_device()
             if config is not None and _krea2_int8_ab_device(device_index):
                 with torch.cuda.device(device_index):

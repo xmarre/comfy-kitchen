@@ -278,8 +278,10 @@ does not change production dispatch or establish model output quality.
 
 For an end-to-end qualification of the measured alternatives, set
 `CK_INT8_KREA2_AB=1` before process startup. This diagnostic opt-in applies
-only to six exact FP16, bias-free, residual-free ConvRot-256 GEMM shapes on
-SM120 with 188 SMs, outside compilation and stream capture. Each accepted
+only to six FP16, bias-free, residual-free ConvRot-256 GEMM tile grids on
+SM120 with 188 SMs, outside compilation and stream capture. The row count
+may vary within the measured 128-row tile interval; N and K must match
+exactly. Other grids use standard dispatch. Each accepted
 explicit route is logged once per shape and device; rejection falls through
 to standard dispatch. Unset the variable (or set it to `0`) for the control.
 This is not a general tuned dispatch policy.

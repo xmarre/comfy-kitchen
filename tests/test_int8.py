@@ -1164,6 +1164,44 @@ def test_explicit_int8_config_output_dtype(dtype, code):
     stream.synchronize()
 
 
+@pytest.mark.parametrize("measured,n,k,config", [
+    (8049, 6144, 6144, 0),
+    (8049, 1536, 6144, 1),
+    (8049, 6144, 16384, 0),
+    (24330, 6144, 6144, 0),
+    (24330, 1536, 6144, 0),
+    (74289, 1536, 6144, 0),
+])
+def test_krea2_int8_ab_grid_boundaries(measured, n, k, config):
+    from comfy_kitchen.backends import cuda as backend
+
+    select = backend._krea2_int8_ab_config
+    lo = ((measured - 1) // 128) * 128 + 1
+    hi = lo + 127
+    for m in range(lo, hi + 1):
+        assert select(m, n, k) == config
+    assert select(measured - 8, n, k) == config
+    for m in (0, -1, lo - 1, hi + 1):
+        assert select(m, n, k) is None
+    assert select(measured, n + 16, k) is None
+    assert select(measured, n, k + 256) is None
+
+
+@pytest.mark.parametrize("m,n,k", [
+    (8049, 16384, 6144),
+    (24330, 16384, 6144),
+    (24330, 6144, 16384),
+    (74289, 6144, 6144),
+    (74289, 16384, 6144),
+    (74289, 6144, 16384),
+])
+def test_krea2_int8_ab_unchanged_geometries(m, n, k):
+    from comfy_kitchen.backends import cuda as backend
+
+    assert backend._krea2_int8_ab_config(m, n, k) is None
+    assert backend._krea2_int8_ab_config(m - 8, n, k) is None
+
+
 @requires_cuda_backend
 @torch.inference_mode()
 def test_krea2_int8_ab_route_and_fallback(monkeypatch):
@@ -1171,7 +1209,8 @@ def test_krea2_int8_ab_route_and_fallback(monkeypatch):
         pytest.skip("requires SM80 or later")
     from comfy_kitchen.backends import cuda as backend
 
-    m, n, k = 8049, 1536, 6144
+    # Exercise a prompt-length variant rather than the measured M itself.
+    m, n, k = 8041, 1536, 6144
     x = torch.randn(m, k, device="cuda", dtype=torch.float16)
     weight = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
     scale = torch.full((n,), 0.005, device="cuda", dtype=torch.float32)
