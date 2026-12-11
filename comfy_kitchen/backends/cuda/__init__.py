@@ -15,6 +15,7 @@
 import contextlib
 import ctypes
 import importlib.util
+import logging
 import os
 import sys
 import weakref
@@ -1741,6 +1742,33 @@ _CONVROT_FUSED_MAX_K = 16384
 _DISABLE_CUTLASS_INT8 = os.environ.get("COMFY_KITCHEN_DISABLE_CUTLASS", "0") == "1"
 
 
+# Opt-in qualification of the exact measured FP16 ConvRot GEMM shapes.
+# Keep the general CUTLASS selector as the default until model-level validation.
+_KREA2_INT8_AB = os.environ.get("CK_INT8_KREA2_AB", "0") == "1"
+_KREA2_INT8_AB_CONFIGS = {
+    (8049, 6144, 6144): 0,
+    (8049, 1536, 6144): 1,
+    (8049, 6144, 16384): 0,
+    (24330, 6144, 6144): 0,
+    (24330, 1536, 6144): 0,
+    (74289, 1536, 6144): 0,
+}
+
+
+@cache
+def _krea2_int8_ab_device(device_index: int) -> bool:
+    props = torch.cuda.get_device_properties(device_index)
+    return (props.major, props.minor, props.multi_processor_count) == (12, 0, 188)
+
+
+@cache
+def _report_krea2_int8_ab(device_index, m, n, k, config, accepted):
+    logging.getLogger(__name__).info(
+        "INT8 GEMM qualification: device=%d M=%d N=%d K=%d config=%d route=%s",
+        device_index, m, n, k, config, "explicit" if accepted else "standard fallback",
+    )
+
+
 def quantize_int8_tensorwise(
     x: torch.Tensor,
     scale: torch.Tensor | float | str | None = None,
@@ -2202,6 +2230,39 @@ def int8_linear(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    return _int8_linear(x, weight, weight_scale, bias, out_dtype, convrot, convrot_groupsize,
+                        input_act, input_act_weight, input_act_eps, residual, residual_scale)
+
+
+def _shared_convrot_linears(x, operands):
+    """All operands have passed the layout and CUDA dispatch checks."""
+    k = x.shape[-1]
+    rows = x.view(-1, k)
+    if (rows.shape[0] <= 2 or not 256 <= k <= _CONVROT_FUSED_MAX_K or k % 256
+            or not _convrot_fused_shared_memory_fits(rows, k, 256)):
+        return NotImplemented
+    # Keep both buffers local to one stream and one immutable input. No
+    # workspace survives the group, including on an exception partway through.
+    prepared = quantize_int8_rowwise_convrot64(rows, 256)
+    return tuple(_int8_linear(x, weight, scale, convrot=True, prepared=prepared)
+                 for weight, scale in operands)
+
+
+def _int8_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor = None,
+    out_dtype: torch.dtype = None,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+    input_act: str | None = None,
+    input_act_weight: torch.Tensor | None = None,
+    input_act_eps: float = 0.0,
+    residual: torch.Tensor | None = None,
+    residual_scale: torch.Tensor | None = None,
+    *, prepared=None,
+) -> torch.Tensor:
     if residual is not None and residual_scale is None:
         raise ValueError("int8_linear: residual requires residual_scale")
     orig_shape = x.shape
@@ -2306,8 +2367,9 @@ def int8_linear(
         )
         return _finish(out)
 
-    # cuBLAS INT8 GEMM requires row-wise quantized activations and tensor-wise quantized weights.
-    if convrot:
+    if prepared is not None:
+        x_qdata, x_scale = prepared
+    elif convrot:
         # Fused wins for small K (narrow block) and large K (wide block); the
         # 5120 < K < 8192 band loses to the rotate-matmul path on both, so skip
         # it. (Real model hidden dims avoid that band anyway.)
@@ -2429,6 +2491,27 @@ def int8_linear(
                 stream_ptr,
             )
             fused_residual_done = used_cutlass
+        if (_KREA2_INT8_AB and not used_cutlass and convrot and convrot_groupsize == 256
+                and input_act in (None, "none") and out_dtype == torch.float16
+                and bias is None and residual is None
+                and not torch.compiler.is_compiling()
+                and hasattr(_C, "cutlass_int8_dequant_config")):
+            config = _KREA2_INT8_AB_CONFIGS.get((m, n, k))
+            device_index = x_qdata.get_device()
+            if config is not None and _krea2_int8_ab_device(device_index):
+                with torch.cuda.device(device_index):
+                    if not torch.cuda.is_current_stream_capturing():
+                        used_cutlass = _C.cutlass_int8_dequant_config(
+                            _wrap_for_dlpack(x_qdata),
+                            _wrap_for_dlpack(weight),
+                            _wrap_for_dlpack(x_scale),
+                            _wrap_for_dlpack(ws_cutlass),
+                            _wrap_for_dlpack(out),
+                            output_dtype_code,
+                            config,
+                            stream_ptr,
+                        )
+                        _report_krea2_int8_ab(device_index, m, n, k, config, used_cutlass)
         if not used_cutlass:
             used_cutlass = _C.cutlass_int8_dequant(
                 _wrap_for_dlpack(x_qdata),

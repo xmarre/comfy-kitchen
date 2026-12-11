@@ -242,6 +242,48 @@ dq = qt.dequantize()
 ```
 
 
+### Shared ConvRot projections
+
+Under inference mode, call `TensorWiseINT8Layout.linear_shared_input(x, weights)`
+for a tuple of bias-free INT8 ConvRot linears that consume one unchanged
+contiguous FP16 or BF16 CUDA tensor. Keep all weights resident on that device
+for the call. The method checks the whole group before quantizing. It returns
+a tuple of separate outputs in weight order, or `NotImplemented` for standard
+per-layer dispatch. It honors backend selection and excludes tiled/transposed
+weights, small row counts, graph capture, autocast and other rotation sizes.
+The row codes and FP32 scales live only for that call. Each GEMM retains its
+own shape, weight scale, output dtype and backend epilogue.
+
+`python samples/benchmark_shared_convrot.py --rows 74224` checks output
+equality and reports first calls, interleaved warm wall and CUDA-event
+samples and memory peaks. Rows include all text and image tokens. Large
+shapes require substantial free memory, especially for the initial paired
+comparison. This measures the layout API in isolation. Validate the consuming
+model separately, including hooks, weight patches, and actual residency.
+
+### Fused INT8 GEMM configuration sweep
+
+`python samples/benchmark_int8_configs.py` measures the current bias-free
+CUTLASS INT8 GEMM configurations with FP16 output on representative Krea 2
+projection shapes. The row counts include conditioning and reference tokens;
+override them with `--rows` for another workload. `--dtype bfloat16` selects
+the corresponding BF16 kernels. The sweep checks an independent sampled
+integer reference, rejects configurations whose full output differs from
+automatic dispatch, then reports randomized interleaved CUDA-event samples
+as JSON lines. The default cache-perturbation buffer is 256 MiB; use
+`--cache-scrub-mib 0` for repeated-operand timings. Neither mode reproduces
+the complete model's cache behavior. Close other GPU workloads before
+running; the largest cases require several GiB of free VRAM. This benchmark
+does not change production dispatch or establish model output quality.
+
+For an end-to-end qualification of the measured alternatives, set
+`CK_INT8_KREA2_AB=1` before process startup. This diagnostic opt-in applies
+only to six exact FP16, bias-free, residual-free ConvRot-256 GEMM shapes on
+SM120 with 188 SMs, outside compilation and stream capture. Each accepted
+explicit route is logged once per shape and device; rejection falls through
+to standard dispatch. Unset the variable (or set it to `0`) for the control.
+This is not a general tuned dispatch policy.
+
 ## Installation
 
 ### From PyPI
