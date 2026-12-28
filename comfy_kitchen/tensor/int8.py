@@ -76,18 +76,19 @@ class PreparedInt8Input:
     prepared them, and callers must not keep them across a change of the source.
     """
 
-    __slots__ = ("shape", "dtype", "_rows", "_scales", "_backend")
+    __slots__ = ("_backend", "_rows", "_scales", "device", "dtype", "shape")
 
     def __init__(self, shape, dtype, rows, scales, backend):
         self.shape = shape
         self.dtype = dtype
+        self.device = rows.device
         self._rows = rows
         self._scales = scales
         self._backend = backend
 
     def accepts(self, weight) -> bool:
         """Whether linear() can multiply by this weight."""
-        return _convrot_operand(weight, self.shape, self._rows.device) is not None
+        return _convrot_operand(weight, self.shape, self.device) is not None
 
     def linear(self, weight: QuantizedTensor, residual: torch.Tensor | None = None,
                residual_scale: torch.Tensor | None = None, split: int | None = None,
@@ -99,7 +100,7 @@ class PreparedInt8Input:
         activation dtype. S is 2 when split is given: rows of each item from
         split on use the second scale.
         """
-        operand = _convrot_operand(weight, self.shape, self._rows.device)
+        operand = _convrot_operand(weight, self.shape, self.device)
         if operand is None:
             raise ValueError("the weight does not match the prepared INT8 activation")
         weight, weight_scale = operand
@@ -108,9 +109,9 @@ class PreparedInt8Input:
             return out.reshape(*self.shape[:-1], weight.shape[0])
         n = weight.shape[0]
         if (tuple(residual.shape) != (*self.shape[:-1], n) or residual.dtype != self.dtype
-                or residual.device != self._rows.device or not residual.is_contiguous()):
+                or residual.device != self.device or not residual.is_contiguous()):
             raise ValueError("residual must be contiguous and match the projection's shape, dtype and device")
-        if residual_scale.dtype != self.dtype or residual_scale.device != self._rows.device:
+        if residual_scale.dtype != self.dtype or residual_scale.device != self.device:
             raise ValueError("residual_scale must match the activation's dtype and device")
         ranges = _modulation_ranges(residual_scale, self.shape, n, split)
         out = residual if inplace else torch.empty_like(residual)
@@ -160,8 +161,11 @@ def _convrot_operand(weight, shape, device):
             or not isinstance(scale, torch.Tensor) or scale.device != device or scale.dtype != torch.float32
             or not scale.is_contiguous() or scale.numel() not in (1, w.shape[0])):
         return None
-    if w.is_cuda and (w.data_ptr() % 16 or scale.data_ptr() % 16):
-        return None
+    if w.is_cuda:
+        if w.data_ptr() % 16:
+            return None
+        if scale.data_ptr() % 16:
+            scale = scale.clone()
     return w, scale
 
 

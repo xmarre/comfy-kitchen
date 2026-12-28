@@ -2418,6 +2418,7 @@ def _int8_linear(
     # The fused GEMV needs aligned weight rows and an extra shared-memory INT8 row.
     convrot_m1_supported = (
         m == 1
+        and prepared is None
         and _fused_convrot_ok
         and weight.data_ptr() % 16 == 0
         and _convrot_int8_fused_shared_memory_bytes(m, k) + k < _max_dynamic_shared_memory_per_block(x_2d)

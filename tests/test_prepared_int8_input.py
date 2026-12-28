@@ -111,9 +111,47 @@ def test_unsupported_inputs_and_weights():
                 rows.linear(weight, residual, scale, split)
 
 
+@torch.inference_mode()
+def test_cuda_residual_ranges(monkeypatch):
+    """Each range runs in the fused epilogue on its own views, or falls back for that range only."""
+    q = torch.randint(-127, 128, (12, 512), dtype=torch.int8)
+    scales, weight_scale = torch.rand(12, 1), torch.rand(64)
+    weight = torch.randint(-127, 128, (64, 512), dtype=torch.int8)
+    residual = torch.randn(12, 64, dtype=torch.bfloat16)
+    ranges = [(first, last, torch.randn(64, dtype=torch.bfloat16)) for first, last in ((0, 1), (1, 6), (6, 12))]
+    product = (q.float() @ weight.float().T * scales * weight_scale).bfloat16()
+    expected = torch.cat([torch.addcmul(residual[a:b], product[a:b], scale) for a, b, scale in ranges])
+    calls = []
+
+    class Extension:
+        @staticmethod
+        def cutlass_int8_dequant_residual(a, b, xs, ws, bias, scale, source, out, code, stream):
+            calls.append(("fused", len(a)))
+            if len(a) == 6:
+                return False
+            value = (a.float() @ b.float().T * xs * ws).bfloat16()
+            out.copy_(torch.addcmul(source, value, scale))
+            return True
+
+    def linear(x, w, ws, *, out_dtype, convrot, prepared):
+        calls.append(("linear", len(x)))
+        return (prepared[0].float() @ w.float().T * prepared[1] * ws).to(out_dtype)
+
+    monkeypatch.setattr(cuda, "_C", Extension)
+    monkeypatch.setattr(cuda, "_int8_linear", linear)
+    monkeypatch.setattr(cuda, "_wrap_for_dlpack", lambda t: t)
+    monkeypatch.setattr(cuda, "_empty_cuda_tensor", lambda device, dtype: torch.empty(0, dtype=dtype))
+    monkeypatch.setattr(cuda, "_cuda_device_supports_cutlass_int8_dequant", lambda t: True)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: type("Stream", (), {"cuda_stream": 0}))
+    out = cuda._int8_rows_linear(q, scales, weight, weight_scale, torch.bfloat16, residual, ranges, torch.empty_like(residual))
+    assert calls == [("linear", 1), ("fused", 5), ("fused", 6), ("linear", 6)] and torch.equal(out, expected)
+    cuda._int8_rows_linear(q, scales, weight, weight_scale, torch.bfloat16, residual, ranges, residual)
+    assert torch.equal(residual, expected)
+
+
 @requires_cuda_backend
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("items,split", [(1, None), (1, 100), (2, None), (2, 100)])
+@pytest.mark.parametrize("items,split", [(1, None), (1, 1), (1, 100), (2, None), (2, 100)])
 @pytest.mark.parametrize("k", [3072, 5376, 6144])
 @torch.inference_mode()
 def test_cuda_matches_unfused_operators(dtype, items, split, k):
