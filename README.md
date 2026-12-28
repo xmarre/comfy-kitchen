@@ -270,6 +270,39 @@ ConvRot transform. It returns a callable for the existing GEMM path, or
 weight resident and invoke the callable on the preparing stream before
 releasing the weight. The callable does not retain either FP input.
 
+### Prepared INT8 inputs
+
+`TensorWiseINT8Layout` can also separate the activation from the weights.
+Three methods return a `PreparedInt8Input`, or `NotImplemented` before any
+launch:
+
+- `prepare_input(x)` rotates and quantizes `x`.
+- `prepare_rms_adaln_input(x, scale, shift, eps, split=None)` does the same for
+  `rmsnorm(x) * (1 + scale) + shift`. On CUDA, one kernel reads `x` and writes
+  only the INT8 rows and their scales. `scale` and `shift` are
+  `[1 or B, S, K]`. With `split`, rows of each item from `split` on use the
+  second of two modulation rows.
+- `prepare_gated_input(x, other, transform)` covers the two gates above.
+
+```python
+rows = TensorWiseINT8Layout.prepare_rms_adaln_input(x, scale, shift, eps)
+query, key = rows.linear(query_weight), rows.linear(key_weight)
+x = rows.linear(output_weight, residual=x, residual_scale=gate, inplace=True)
+```
+
+The rows do not depend on a weight, so a caller can load, patch and release one
+weight before it resolves the next one. `accepts(weight)` reports whether a
+weight can use the rows. `linear` adds `residual + residual_scale * projection`
+in the GEMM epilogue and can write it over the residual. The rows are valid on
+the stream that prepared them.
+
+Inputs are contiguous FP16 or BF16 tensors with a multiple of 256 features and
+no gradients. The modulated CUDA kernel needs compute capability 8.6 or later,
+more than 8 rows and 3072 to 16384 features (up to 8192 before 9.0). The gated
+kernels need 9.0 or later. CUDA graph capture is supported. Call
+`warm_gated_input(device, dtype)` before the capture, because the gate tables
+cannot be built inside a graph.
+
 ### Fused INT8 GEMM configuration sweep
 
 `python samples/benchmark_int8_configs.py` measures the current bias-free

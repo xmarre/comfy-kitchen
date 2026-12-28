@@ -2387,6 +2387,11 @@ extern "C" {
         const void *input, const void *other, const uint16_t *lut, int8_t *output, float *scales,
         int64_t rows, int columns, int dtype, int act, cudaStream_t stream);
 
+    bool launch_quantize_int8_rms_affine_convrot(
+        const void *input, const void *scale, const void *shift, int8_t *output, float *scales,
+        int64_t rows, int columns, int item_rows, int split, int item_stride, float eps, int dtype,
+        cudaStream_t stream);
+
     void launch_quantize_int8_rowwise_kernel(
         const void* input,
         void* output,
@@ -4274,6 +4279,37 @@ bool quantize_int8_gated_convrot(
         scales.data(), rows, int(cols), dtype, act, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
+// scale and shift hold [items, segments, K] or [1, segments, K] modulation rows
+// as [G, K]. Rows of each item from `split` on use its second segment.
+bool quantize_int8_rms_affine_convrot(
+    nb::ndarray<nb::ndim<2>, nb::device::cuda, nb::c_contig> input,
+    nb::ndarray<nb::ndim<2>, nb::device::cuda, nb::c_contig> scale,
+    nb::ndarray<nb::ndim<2>, nb::device::cuda, nb::c_contig> shift,
+    nb::ndarray<int8_t, nb::ndim<2>, nb::device::cuda, nb::c_contig> output,
+    nb::ndarray<float, nb::ndim<2>, nb::device::cuda, nb::c_contig> scales,
+    int64_t item_rows, int64_t split, float eps, uintptr_t stream_ptr) {
+    const int64_t rows = input.shape(0), cols = input.shape(1), groups = scale.shape(0);
+    const int dtype = map_dtype_to_code(input.dtype());
+    const int device = input.device_id();
+    if ((dtype != 1 && dtype != 2) || map_dtype_to_code(scale.dtype()) != dtype
+        || map_dtype_to_code(shift.dtype()) != dtype || cols > 16384 || rows > INT32_MAX
+        || item_rows <= 0 || rows % item_rows || split <= 0 || split > item_rows
+        || int64_t(scale.shape(1)) != cols || int64_t(shift.shape(0)) != groups || int64_t(shift.shape(1)) != cols
+        || int64_t(output.shape(0)) != rows || int64_t(output.shape(1)) != cols
+        || int64_t(scales.shape(0)) != rows || scales.shape(1) != 1
+        || scale.device_id() != device || shift.device_id() != device
+        || output.device_id() != device || scales.device_id() != device) {
+        throw std::invalid_argument("Invalid modulated INT8 ConvRot operands");
+    }
+    const int64_t segments = split < item_rows ? 2 : 1;
+    if (groups != segments && groups != segments * (rows / item_rows))
+        throw std::invalid_argument("Modulated INT8 ConvRot needs one modulation row per segment and item");
+    return launch_quantize_int8_rms_affine_convrot(
+        input.data(), scale.data(), shift.data(), output.data(), scales.data(), rows, int(cols),
+        int(item_rows), int(split), groups == segments ? 0 : int(segments), eps, dtype,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
 void quantize_int8_rowwise_convrot64(
     nb::ndarray<nb::ndim<2>, nb::device::cuda> input,
     nb::ndarray<int8_t, nb::ndim<2>, nb::device::cuda> output,
@@ -5359,6 +5395,7 @@ NB_MODULE(_C, m) {
           nb::arg("stream_ptr"));
 
     m.def("quantize_int8_gated_convrot", &quantize_int8_gated_convrot);
+    m.def("quantize_int8_rms_affine_convrot", &quantize_int8_rms_affine_convrot);
     m.def("quantize_int8_rowwise_convrot64", &quantize_int8_rowwise_convrot64,
           "Fused ConvRot rowwise INT8 quantization using 64-lane FHT groups. "
           "act_code applies an activation to the input first (the comfy::kAct* "

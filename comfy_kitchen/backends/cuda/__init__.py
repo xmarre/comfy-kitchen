@@ -2206,6 +2206,9 @@ def int8_linear(
                         input_act, input_act_weight, input_act_eps, residual, residual_scale)
 
 
+_gated_convrot_luts_ready = set()
+
+
 @cache
 def _gated_convrot_lut(device, dtype, transform):
     # Evaluate all 16-bit input patterns with the installed PyTorch kernel.
@@ -2215,6 +2218,7 @@ def _gated_convrot_lut(device, dtype, transform):
     gate = torch.nn.functional.silu(values) if transform == "swiglu" else values.sigmoid()
     stream = torch.cuda.current_stream(device)
     ready = stream.record_event()
+    _gated_convrot_luts_ready.add((device, dtype, transform))
     return gate.view(torch.int16), stream, ready
 
 
@@ -2231,14 +2235,85 @@ def _quantize_int8_gated_convrot(rows, other, transform):
     scales = torch.empty((m, 1), dtype=torch.float32, device=rows.device)
     act = _input_act_code("swiglu") if transform == "swiglu" else 5
     stream = torch.cuda.current_stream(rows.device)
+    capturing = torch.cuda.is_current_stream_capturing()
+    if capturing and (rows.device, rows.dtype, transform) not in _gated_convrot_luts_ready:
+        # A table built here would be written by the graph and read outside it.
+        return NotImplemented
     lut, initialized_on, ready = _gated_convrot_lut(rows.device, rows.dtype, transform)
-    if stream != initialized_on:
+    if capturing:
+        # The capture stream cannot wait for an event recorded outside the graph.
+        if not ready.query():
+            return NotImplemented
+    elif stream != initialized_on:
         stream.wait_event(ready)
         lut.record_stream(stream)
     if not launch(_wrap_for_dlpack(rows), _wrap_for_dlpack(other), _wrap_for_dlpack(lut),
                   _wrap_for_dlpack(q), _wrap_for_dlpack(scales), act, stream.cuda_stream):
         return NotImplemented
     return q, scales
+
+
+def _quantize_int8_rms_affine_convrot(rows, scale, shift, item_rows, split, eps):
+    """Rotate and quantize ``rmsnorm(rows) * (1 + scale) + shift`` in one launch.
+
+    scale and shift are [G, K] modulation rows in the input dtype, one per
+    segment, or one per item and segment.
+    """
+    launch = getattr(_C, "quantize_int8_rms_affine_convrot", None)
+    m, k = rows.shape
+    max_k = _CONVROT_FUSED_MAX_K if _cuda_device_capability(rows.get_device())[0] >= 9 else 8192
+    if (launch is None or m <= 8 or not 3072 <= k <= max_k or k % 256
+            or not _convrot_fused_shared_memory_fits(rows, k, 256)
+            or not _aligned16(scale) or not _aligned16(shift)):
+        return NotImplemented
+    q = torch.empty((m, k), dtype=torch.int8, device=rows.device)
+    scales = torch.empty((m, 1), dtype=torch.float32, device=rows.device)
+    if not launch(_wrap_for_dlpack(rows), _wrap_for_dlpack(scale), _wrap_for_dlpack(shift), _wrap_for_dlpack(q),
+                  _wrap_for_dlpack(scales), item_rows, split, float(eps),
+                  torch.cuda.current_stream(rows.device).cuda_stream):
+        return NotImplemented
+    return q, scales
+
+
+def _quantize_int8_convrot_rows(rows):
+    k = rows.shape[-1]
+    if (rows.shape[0] <= 2 or not 256 <= k <= _CONVROT_FUSED_MAX_K or k % 256
+            or not _convrot_fused_shared_memory_fits(rows, k, 256)):
+        return NotImplemented
+    return quantize_int8_rowwise_convrot64(rows, 256)
+
+
+def _int8_rows_linear(q, scales, weight, weight_scale, out_dtype, residual=None, ranges=None, out=None):
+    """Multiply prepared INT8 rows by a weight, optionally adding a scaled residual.
+
+    With residual [M, N], out receives ``residual + scale * product``. ranges lists
+    the (first_row, last_row, scale) parts of M, each with a length-N scale. out
+    can be residual: the epilogue reads and writes each element in the same thread.
+    """
+    if residual is None:
+        return _int8_linear(q, weight, weight_scale, out_dtype=out_dtype, convrot=True, prepared=(q, scales))
+    m, n = q.shape[0], weight.shape[0]
+    weight_scale = _int8_weight_scale_arg(weight_scale, q.device)
+    fused = (not _DISABLE_CUTLASS_INT8 and _cuda_device_supports_cutlass_int8_dequant(q)
+             and _aligned16(residual) and _aligned16(out) and n * residual.element_size() % 16 == 0)
+    ws = weight_scale if weight_scale.numel() == n else weight_scale.expand(n).contiguous()
+    for first, last, scale in ranges:
+        rows = slice(first, last)
+        row_scales = scales[rows]
+        if fused and last - first > 2 and not _prefer_cublas_int8_fallback(last - first, n, q.shape[1], q.get_device()):
+            if not _aligned16(row_scales):
+                row_scales = row_scales.clone()
+            if _C.cutlass_int8_dequant_residual(
+                    _wrap_for_dlpack(q[rows]), _wrap_for_dlpack(weight), _wrap_for_dlpack(row_scales),
+                    _wrap_for_dlpack(ws), _wrap_for_dlpack(_empty_cuda_tensor(q.device, out_dtype)),
+                    _wrap_for_dlpack(_gemm_vector_arg(scale, q.device, out_dtype)),
+                    _wrap_for_dlpack(residual[rows]), _wrap_for_dlpack(out[rows]), DTYPE_TO_CODE[out_dtype],
+                    torch.cuda.current_stream(q.device).cuda_stream):
+                continue
+        part = _int8_linear(q[rows], weight, weight_scale, out_dtype=out_dtype, convrot=True,
+                            prepared=(q[rows], row_scales))
+        torch.addcmul(residual[rows], part, scale, out=out[rows])
+    return out
 
 
 def _prepare_gated_convrot_linear(x, other, transform, weight, scale):
@@ -2343,6 +2418,7 @@ def _int8_linear(
     # The fused GEMV needs aligned weight rows and an extra shared-memory INT8 row.
     convrot_m1_supported = (
         m == 1
+        and prepared is None
         and _fused_convrot_ok
         and weight.data_ptr() % 16 == 0
         and _convrot_int8_fused_shared_memory_bytes(m, k) + k < _max_dynamic_shared_memory_per_block(x_2d)

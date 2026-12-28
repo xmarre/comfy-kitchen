@@ -27,12 +27,25 @@
 #include <string>
 #include <type_traits>
 
-#ifdef COMFY_HAVE_CONVROT_BF16
 namespace comfy {
+// RMSNorm and affine modulation of the quantizer input:
+//   row = rmsnorm(row, eps) * (1 + scale[r]) + shift[r]
+// scale and shift hold `columns` values per modulation row in the input dtype.
+// Input rows come in items of item_rows. Rows of an item from `split` on use
+// the item's second modulation row. item_stride is the number of modulation
+// rows per item, or 0 when all items share them.
+struct ConvrotAffine {
+    const uint16_t *scale, *shift;
+    int item_rows, split, item_stride;
+    float eps;
+};
+
+#ifdef COMFY_HAVE_CONVROT_BF16
 bool try_quantize_int8_convrot_fast(const void *, void *, float *, int64_t, int, int, cudaStream_t,
-                                   const void *other = nullptr, const uint16_t *lut = nullptr, int act = kActNone);
-}
+                                   const void *other = nullptr, const uint16_t *lut = nullptr, int act = kActNone,
+                                   const ConvrotAffine *affine = nullptr);
 #endif
+}
 
 namespace comfy {
 
@@ -650,18 +663,12 @@ __global__ __launch_bounds__(64) void quantize_int8_rowwise_convrot_bf16_kernel(
     convrot_rotate_quantize_row<true, 4096>(v, shared, peaks, q, scales, t, row, 4096);
 }
 
-template <bool BFloat>
-__global__ __launch_bounds__(256) void quantize_convrot_runtime(
-    const __grid_constant__ CUtensorMap input, int8_t *__restrict__ q,
-    float *__restrict__ scales, const uint16_t *__restrict__ raw_input,
-    int columns) {
-    extern __shared__ __align__(1024) float shared[];
-    __shared__ float peaks[8];
-    int t = threadIdx.x, row = blockIdx.x;
+// Load one packed 16-bit row into the bottom of the rotation workspace.
+__device__ __forceinline__ void convrot_load_row(const CUtensorMap &input, const uint16_t *raw_input,
+                                                 float *shared, uint64_t *barrier, int t, int row, int columns) {
     unsigned sm = unsigned(__cvta_generic_to_shared(shared));
 #if __CUDA_ARCH__ >= 900
-    __shared__ __align__(8) uint64_t barrier;
-    unsigned bar = unsigned(__cvta_generic_to_shared(&barrier));
+    unsigned bar = unsigned(__cvta_generic_to_shared(barrier));
     int bytes = blockDim.x * 64 * 2;
     if (t == 0) {
         asm volatile("mbarrier.init.shared.b64 [%0],1; fence.mbarrier_init.release.cluster; "
@@ -686,8 +693,81 @@ __global__ __launch_bounds__(256) void quantize_convrot_runtime(
     asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
 #endif
+}
+
+template <bool BFloat>
+__global__ __launch_bounds__(256) void quantize_convrot_runtime(
+    const __grid_constant__ CUtensorMap input, int8_t *__restrict__ q,
+    float *__restrict__ scales, const uint16_t *__restrict__ raw_input,
+    int columns) {
+    extern __shared__ __align__(1024) float shared[];
+    __shared__ float peaks[8];
+    __shared__ __align__(8) uint64_t barrier;
+    int t = threadIdx.x, row = blockIdx.x;
+    convrot_load_row(input, raw_input, shared, &barrier, t, row, columns);
     float v[64];
     convrot_read_row<BFloat>(shared, v, t);
+    __syncthreads();
+    convrot_rotate_quantize_row<BFloat>(v, shared, peaks, q, scales, t, row, columns);
+}
+
+// Normalize and modulate the row held in registers. The result is rounded to
+// the input dtype, as rms_adaln rounds its output. Threads past the last column
+// hold zeros, so they do not change the sum. warp_sums is free again after the
+// caller's next barrier.
+template <bool BFloat>
+__device__ __forceinline__ void convrot_rms_affine_row(float (&v)[64], float *warp_sums,
+                                                       const ConvrotAffine &affine, int t, int row, int columns) {
+    using Input = std::conditional_t<BFloat, nv_bfloat16, half>;
+    float sum = 0;
+#pragma unroll
+    for (int i = 0; i < 64; i++)
+        sum += v[i] * v[i];
+#pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2)
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+    if ((t & 31) == 0)
+        warp_sums[t / 32] = sum;
+    __syncthreads();
+    sum = 0;
+#pragma unroll
+    for (int w = 0; w < 8; w++)
+        if (w < blockDim.x / 32)
+            sum += warp_sums[w];
+    const float rstd = rsqrtf(sum * (1.0f / static_cast<float>(columns)) + affine.eps);
+    if (t * 64 >= columns)
+        return;
+    const int item = row / affine.item_rows;
+    const int modulation = item * affine.item_stride + (row - item * affine.item_rows >= affine.split);
+    const int64_t first = int64_t(modulation) * columns + t * 64;
+#pragma unroll
+    for (int chunk = 0; chunk < 64; chunk += 8) {
+        const uint4 scale = *reinterpret_cast<const uint4 *>(affine.scale + first + chunk);
+        const uint4 shift = *reinterpret_cast<const uint4 *>(affine.shift + first + chunk);
+        const unsigned scale_words[4] = {scale.x, scale.y, scale.z, scale.w};
+        const unsigned shift_words[4] = {shift.x, shift.y, shift.z, shift.w};
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float2 a = convrot_decode<BFloat>(scale_words[j]), b = convrot_decode<BFloat>(shift_words[j]);
+            float &x = v[chunk + j * 2], &y = v[chunk + j * 2 + 1];
+            x = to_float(from_float<Input>(x * rstd * (1.0f + a.x) + b.x));
+            y = to_float(from_float<Input>(y * rstd * (1.0f + a.y) + b.y));
+        }
+    }
+}
+
+template <bool BFloat>
+__global__ __launch_bounds__(256) void quantize_rms_affine_convrot_runtime(
+    const __grid_constant__ CUtensorMap input, int8_t *__restrict__ q, float *__restrict__ scales,
+    const uint16_t *__restrict__ raw_input, const ConvrotAffine affine, int columns) {
+    extern __shared__ __align__(1024) float shared[];
+    __shared__ float peaks[8];
+    __shared__ __align__(8) uint64_t barrier;
+    const int t = threadIdx.x, row = blockIdx.x;
+    convrot_load_row(input, raw_input, shared, &barrier, t, row, columns);
+    float v[64];
+    convrot_read_row<BFloat>(shared, v, t);
+    convrot_rms_affine_row<BFloat>(v, peaks, affine, t, row, columns);
     __syncthreads();
     convrot_rotate_quantize_row<BFloat>(v, shared, peaks, q, scales, t, row, columns);
 }
@@ -2121,11 +2201,13 @@ static bool convrot_has_image(int cc) {
 
 bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scales,
                                     int64_t rows, int columns, int dtype, cudaStream_t stream,
-                                    const void *other, const uint16_t *lut, int act) {
+                                    const void *other, const uint16_t *lut, int act,
+                                    const ConvrotAffine *affine) {
     if ((dtype != 1 && dtype != 2) || columns < 3072 || columns > 16384 || columns % 256 ||
         rows <= 8 || rows > std::numeric_limits<int>::max() ||
         reinterpret_cast<uintptr_t>(input) % 16 || reinterpret_cast<uintptr_t>(output) % 16 ||
-        reinterpret_cast<uintptr_t>(other) % 16)
+        reinterpret_cast<uintptr_t>(other) % 16 ||
+        (affine && (reinterpret_cast<uintptr_t>(affine->scale) % 16 || reinterpret_cast<uintptr_t>(affine->shift) % 16)))
         return false;
     int device, major, minor;
     if (cudaGetDevice(&device) != cudaSuccess ||
@@ -2191,6 +2273,18 @@ bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scal
         else
             dtype == 2 ? launch(quantize_gated_convrot_runtime<true, kActSigmoidGate>)
                        : launch(quantize_gated_convrot_runtime<false, kActSigmoidGate>);
+    } else if (affine) {
+        const int shared_bytes = threads * 64 * sizeof(float);
+        const auto launch = [&](auto kernel) {
+            // Static peaks and barrier also consume shared memory at K=12288.
+            if (shared_bytes >= 49152 && cudaFuncSetAttribute(kernel,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes) != cudaSuccess)
+                throw std::runtime_error("ConvRot: cannot opt in to shared memory for wide modulated rows");
+            kernel<<<rows, threads, shared_bytes, stream>>>(
+                map, static_cast<int8_t *>(output), scales, static_cast<const uint16_t *>(input), *affine, columns);
+        };
+        dtype == 2 ? launch(quantize_rms_affine_convrot_runtime<true>)
+                   : launch(quantize_rms_affine_convrot_runtime<false>);
     } else if (dtype == 2 && columns == 4096) {
         quantize_int8_rowwise_convrot_bf16_kernel<<<static_cast<unsigned int>(rows), 64, 0, stream>>>(
             map, static_cast<int8_t *>(output), scales, static_cast<const nv_bfloat16 *>(input));
@@ -2227,6 +2321,20 @@ bool launch_quantize_int8_gated_convrot(
 {
 #ifdef COMFY_HAVE_CONVROT_BF16
     return comfy::try_quantize_int8_convrot_fast(input, output, scales, rows, columns, dtype, stream, other, lut, act);
+#else
+    return false;
+#endif
+}
+
+bool launch_quantize_int8_rms_affine_convrot(
+    const void *input, const void *scale, const void *shift, int8_t *output, float *scales,
+    int64_t rows, int columns, int item_rows, int split, int item_stride, float eps, int dtype, cudaStream_t stream)
+{
+#ifdef COMFY_HAVE_CONVROT_BF16
+    const comfy::ConvrotAffine affine{static_cast<const uint16_t *>(scale), static_cast<const uint16_t *>(shift),
+                                      item_rows, split, item_stride, eps};
+    return comfy::try_quantize_int8_convrot_fast(input, output, scales, rows, columns, dtype, stream,
+                                                 nullptr, nullptr, comfy::kActNone, &affine);
 #else
     return false;
 #endif
