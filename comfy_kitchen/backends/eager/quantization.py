@@ -1059,7 +1059,17 @@ def int8_linear(
 
     # Quantize input per-row
     x_8, x_scale = quantize_int8_rowwise(x_2d)
+    result = _int8_rows_matmul(x_8, x_scale, weight, weight_scale, out_dtype)
 
+    if bias is not None:
+        result = result + bias.to(device=result.device, dtype=result.dtype).reshape(1, -1)
+
+    result = result.reshape(*orig_shape[:-1], weight.shape[0])
+    return _apply_residual(result, residual, residual_scale)
+
+
+def _int8_rows_matmul(x_8, x_scale, weight, weight_scale, out_dtype):
+    """[M, K] INT8 rows times an [N, K] INT8 weight, scaled to out_dtype."""
     # Compute: x_8 @ weight.T using fast int8 matmul when shape constraints allow it.
     # weight is [N, K], we need [K, N] for matmul so transpose
     result = _int8_matmul_accumulate(x_8, weight.T.contiguous())
@@ -1085,13 +1095,41 @@ def int8_linear(
         chunk_scaled = chunk_scaled.to(out_dtype)
         scaled_parts.append(chunk_scaled)
 
-    result = torch.cat(scaled_parts, dim=0)
+    return torch.cat(scaled_parts, dim=0)
 
-    if bias is not None:
-        result = result + bias.to(device=result.device, dtype=result.dtype).reshape(1, -1)
 
-    result = result.reshape(*orig_shape[:-1], weight.shape[0])
-    return _apply_residual(result, residual, residual_scale)
+def _quantize_int8_convrot_rows(rows):
+    h = _build_hadamard(256, device=rows.device, dtype=rows.dtype)
+    return quantize_int8_rowwise(_rotate_activation(rows, h, 256))
+
+
+def _quantize_int8_rms_affine_convrot(rows, scale, shift, item_rows, split, eps):
+    from .adaln import rms_adaln
+
+    items = rows.shape[0] // item_rows
+    segments = 1 if split == item_rows else 2
+    index = torch.arange(rows.shape[0], device=rows.device)
+    modulation = index % item_rows >= split
+    if scale.shape[0] != segments:
+        modulation = modulation + index // item_rows * segments
+    assert scale.shape[0] in (segments, segments * items)
+    modulation = modulation.long()
+    x = rms_adaln(rows.float(), scale[modulation].float(), shift[modulation].float(), eps)
+    return _quantize_int8_convrot_rows(x.to(rows.dtype))
+
+
+def _quantize_int8_gated_convrot(rows, other, transform):
+    x = torch.nn.functional.silu(rows) * other if transform == "swiglu" else rows * other.sigmoid()
+    return _quantize_int8_convrot_rows(x)
+
+
+def _int8_rows_linear(q, scales, weight, weight_scale, out_dtype, residual=None, ranges=None, out=None):
+    projected = _int8_rows_matmul(q, scales, weight, weight_scale.reshape(-1), out_dtype)
+    if residual is None:
+        return projected
+    for first, last, scale in ranges:
+        torch.addcmul(residual[first:last], projected[first:last], scale, out=out[first:last])
+    return out
 
 
 def _modulate_int8_input(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:

@@ -7,8 +7,10 @@ This provides a QuantizedTensor layout for tensor-wise INT8 quantization.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
+import math
 from dataclasses import dataclass
 
 import torch
@@ -63,6 +65,132 @@ def _has_native_fusion(func_name: str, kwargs: dict) -> bool:
         return registry.get_capable_backend(func_name, kwargs) != "eager"
     except NoCapableBackendError:
         return False
+
+
+class PreparedInt8Input:
+    """INT8 ConvRot rows of one activation, ready for any number of projections.
+
+    The rows do not depend on a weight. A caller can therefore resolve, patch and
+    release one weight at a time, and can mix these projections with others that
+    need the floating-point activation. The rows are valid on the stream that
+    prepared them, and callers must not keep them across a change of the source.
+    """
+
+    __slots__ = ("shape", "dtype", "_rows", "_scales", "_backend")
+
+    def __init__(self, shape, dtype, rows, scales, backend):
+        self.shape = shape
+        self.dtype = dtype
+        self._rows = rows
+        self._scales = scales
+        self._backend = backend
+
+    def accepts(self, weight) -> bool:
+        """Whether linear() can multiply by this weight."""
+        return _convrot_operand(weight, self.shape, self._rows.device) is not None
+
+    def linear(self, weight: QuantizedTensor, residual: torch.Tensor | None = None,
+               residual_scale: torch.Tensor | None = None, split: int | None = None,
+               inplace: bool = False) -> torch.Tensor:
+        """Bias-free projection of the prepared activation.
+
+        With residual, the result is ``residual + residual_scale * projection``;
+        inplace writes it to residual. residual_scale is [1 or B, S, N] in the
+        activation dtype. S is 2 when split is given: rows of each item from
+        split on use the second scale.
+        """
+        operand = _convrot_operand(weight, self.shape, self._rows.device)
+        if operand is None:
+            raise ValueError("the weight does not match the prepared INT8 activation")
+        weight, weight_scale = operand
+        if residual is None:
+            out = self._backend._int8_rows_linear(self._rows, self._scales, weight, weight_scale, self.dtype)
+            return out.reshape(*self.shape[:-1], weight.shape[0])
+        n = weight.shape[0]
+        if (tuple(residual.shape) != (*self.shape[:-1], n) or residual.dtype != self.dtype
+                or residual.device != self._rows.device or not residual.is_contiguous()):
+            raise ValueError("residual must be contiguous and match the projection's shape, dtype and device")
+        if residual_scale.dtype != self.dtype or residual_scale.device != self._rows.device:
+            raise ValueError("residual_scale must match the activation's dtype and device")
+        ranges = _modulation_ranges(residual_scale, self.shape, n, split)
+        out = residual if inplace else torch.empty_like(residual)
+        self._backend._int8_rows_linear(self._rows, self._scales, weight, weight_scale, self.dtype,
+                                        residual.view(-1, n), ranges, out.view(-1, n))
+        return out
+
+
+def _device_scope(x):
+    return torch.cuda.device(x.device) if x.is_cuda else contextlib.nullcontext()
+
+
+def _modulation_segments(modulation, shape, width, split):
+    """Validate [1 or items, segments, width] modulation of ``shape`` activations."""
+    items, item_rows = shape[0], math.prod(shape[1:-1])
+    segments = 1 if split is None else 2
+    if split is not None and not 0 < split < item_rows:
+        raise ValueError(f"split must be inside the {item_rows} rows of an item, got {split}")
+    if modulation.ndim != 3 or modulation.shape[0] not in (1, items) or tuple(modulation.shape[1:]) != (segments, width):
+        raise ValueError(f"modulation must be [1 or {items}, {segments}, {width}], got {tuple(modulation.shape)}")
+    return items, item_rows
+
+
+def _modulation_ranges(modulation, shape, width, split):
+    items, item_rows = _modulation_segments(modulation, shape, width, split)
+    if split is None and modulation.shape[0] == 1:
+        return [(0, items * item_rows, modulation[0, 0])]
+    bounds = [(0, item_rows)] if split is None else [(0, split), (split, item_rows)]
+    return [(item * item_rows + first, item * item_rows + last,
+             modulation[item if modulation.shape[0] > 1 else 0, segment])
+            for item in range(items) for segment, (first, last) in enumerate(bounds)]
+
+
+def _convrot_operand(weight, shape, device):
+    """(codes, scale) when weight can multiply INT8 ConvRot rows of shape, else None."""
+    if type(weight) is not QuantizedTensor or weight._layout_cls != "TensorWiseINT8Layout":
+        return None
+    p, w = weight._params, weight._qdata
+    scale = p.scale
+    rows = math.prod(shape[:-1])
+    if (not p.is_weight or p.tiled or p.transposed or not p.convrot
+            or p.convrot_groupsize != 256 or w.ndim != 2 or not w.numel()
+            or tuple(p.orig_shape) != tuple(w.shape) or w.shape[0] % 16
+            or w.shape[1] != shape[-1] or w.dtype != torch.int8
+            or max(rows * shape[-1], w.numel(), rows * w.shape[0]) >= 2**31
+            or w.device != device or not w.is_contiguous()
+            or not isinstance(scale, torch.Tensor) or scale.device != device or scale.dtype != torch.float32
+            or not scale.is_contiguous() or scale.numel() not in (1, w.shape[0])):
+        return None
+    if w.is_cuda and (w.data_ptr() % 16 or scale.data_ptr() % 16):
+        return None
+    return w, scale
+
+
+def _convrot_rows_backend(x):
+    """The backend that runs INT8 linear on x, when it can also share prepared rows."""
+    if (torch.compiler.is_compiling() or torch.is_grad_enabled() or type(x) is not torch.Tensor
+            or x.ndim < 2 or not x.numel() or not x.is_contiguous() or x.shape[-1] % 256
+            or x.dtype not in (torch.float16, torch.bfloat16) or torch.is_autocast_enabled(x.device.type)):
+        return None
+    if x.device.type == "cpu":
+        from comfy_kitchen.backends.eager import quantization as backend
+    elif x.is_cuda and not torch.version.hip:
+        from comfy_kitchen.backends import cuda as backend
+        if not backend._aligned16(x):
+            return None
+    else:
+        return None
+    k = x.shape[-1]
+    # Empty tensors carry the dtypes and devices of the backend constraints without an allocation.
+    kwargs = {"x": x, "weight": x.new_empty((0, k), dtype=torch.int8),
+              "weight_scale": x.new_empty(0, dtype=torch.float32), "bias": None, "out_dtype": x.dtype,
+              "convrot": True, "convrot_groupsize": 256, "input_act": None,
+              "input_act_weight": None, "input_act_eps": 0., "residual": None, "residual_scale": None}
+    try:
+        if registry.get_implementation("int8_linear", kwargs=kwargs) is not backend.int8_linear:
+            return None
+    except NoCapableBackendError:
+        return None
+    return backend
 
 
 class TensorWiseINT8Layout(QuantizedLayout):
@@ -312,6 +440,65 @@ class TensorWiseINT8Layout(QuantizedLayout):
         return cls._convrot_projections(x, (weight,), other=other, transform=transform)
 
     @classmethod
+    def prepare_input(cls, x: torch.Tensor):
+        """Rotate and quantize x once for several projections.
+
+        Returns a PreparedInt8Input, or NotImplemented before any launch when the
+        installed INT8 linear cannot share its quantized rows.
+        """
+        backend = _convrot_rows_backend(x)
+        if backend is None:
+            return NotImplemented
+        with _device_scope(x):
+            rows = backend._quantize_int8_convrot_rows(x.view(-1, x.shape[-1]))
+        return NotImplemented if rows is NotImplemented else PreparedInt8Input(x.shape, x.dtype, *rows, backend)
+
+    @classmethod
+    def prepare_rms_adaln_input(cls, x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor,
+                                eps: float, split: int | None = None):
+        """prepare_input(rms_adaln(x, scale, shift, eps)) without the intermediate.
+
+        x is [B, ..., K]. scale and shift are [1 or B, S, K] in x's dtype. S is 2
+        when split is given: rows of each item from split on use the second
+        modulation row. The kernel rounds the modulated value to x's dtype, as
+        rms_adaln does.
+        """
+        backend = _convrot_rows_backend(x)
+        if backend is None or scale.dtype != x.dtype or shift.dtype != x.dtype or scale.shape != shift.shape:
+            return NotImplemented
+        k = x.shape[-1]
+        _, item_rows = _modulation_segments(scale, x.shape, k, split)
+        with _device_scope(x):
+            rows = backend._quantize_int8_rms_affine_convrot(
+                x.view(-1, k), scale.reshape(-1, k).contiguous(), shift.reshape(-1, k).contiguous(),
+                item_rows, item_rows if split is None else split, eps)
+        return NotImplemented if rows is NotImplemented else PreparedInt8Input(x.shape, x.dtype, *rows, backend)
+
+    @staticmethod
+    def warm_gated_input(device: torch.device, dtype: torch.dtype) -> None:
+        """Build the gate tables, which prepare_gated_input() cannot build during CUDA graph capture."""
+        if device.type == "cuda" and not torch.version.hip and dtype in (torch.float16, torch.bfloat16):
+            from comfy_kitchen.backends import cuda
+
+            with torch.cuda.device(device):
+                if not torch.cuda.is_current_stream_capturing():
+                    for transform in ("swiglu", "sigmoid_gate"):
+                        cuda._gated_convrot_lut(torch.device("cuda", torch.cuda.current_device()), dtype, transform)
+
+    @classmethod
+    def prepare_gated_input(cls, x: torch.Tensor, other: torch.Tensor, transform: str):
+        """prepare_input(silu(x) * other) for "swiglu", prepare_input(x * sigmoid(other)) for "sigmoid_gate"."""
+        backend = _convrot_rows_backend(x)
+        if (backend is None or transform not in ("swiglu", "sigmoid_gate") or type(other) is not torch.Tensor
+                or other.shape != x.shape or other.device != x.device or other.dtype != x.dtype
+                or not other.is_contiguous()):
+            return NotImplemented
+        k = x.shape[-1]
+        with _device_scope(x):
+            rows = backend._quantize_int8_gated_convrot(x.view(-1, k), other.view(-1, k), transform)
+        return NotImplemented if rows is NotImplemented else PreparedInt8Input(x.shape, x.dtype, *rows, backend)
+
+    @classmethod
     def _convrot_projections(cls, x, weights, *, other=None, transform=None):
         if (torch.compiler.is_compiling() or not torch.is_inference_mode_enabled()
                 or type(x) is not torch.Tensor or not x.is_cuda or torch.version.hip
@@ -326,20 +513,10 @@ class TensorWiseINT8Layout(QuantizedLayout):
                 return NotImplemented
             operands = []
             for weight in weights:
-                if type(weight) is not QuantizedTensor or weight._layout_cls != cls.__name__:
+                operand = _convrot_operand(weight, x.shape, x.device)
+                if operand is None:
                     return NotImplemented
-                p, w = weight._params, weight._qdata
-                scale = p.scale
-                if (not p.is_weight or p.tiled or p.transposed or not p.convrot
-                        or p.convrot_groupsize != 256 or w.ndim != 2 or not w.numel()
-                        or tuple(p.orig_shape) != tuple(w.shape) or w.shape[0] % 16
-                        or w.shape[1] != x.shape[-1] or w.dtype != torch.int8
-                        or max(x.numel(), w.numel(), x.numel() // x.shape[-1] * w.shape[0]) >= 2**31
-                        or w.device != x.device or not w.is_contiguous() or not cuda._aligned16(w)
-                        or not isinstance(scale, torch.Tensor) or scale.device != x.device or scale.dtype != torch.float32
-                        or not scale.is_contiguous() or scale.numel() not in (1, w.shape[0])
-                        or not cuda._aligned16(scale)):
-                    return NotImplemented
+                w, scale = operand
                 kwargs = {"x": x, "weight": w, "weight_scale": scale, "bias": None, "out_dtype": x.dtype,
                           "convrot": True, "convrot_groupsize": 256, "input_act": None,
                           "input_act_weight": None, "input_act_eps": 0., "residual": None, "residual_scale": None}
